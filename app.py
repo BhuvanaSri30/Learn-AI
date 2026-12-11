@@ -29,15 +29,7 @@ import learning_store as store
 
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY")
-if not app.config["SECRET_KEY"]:
-    os.makedirs(app.instance_path, exist_ok=True)
-    secret_path = os.path.join(app.instance_path, "flask_secret_key")
-    if not os.path.exists(secret_path):
-        with open(secret_path, "w", encoding="utf-8") as secret_file:
-            secret_file.write(secrets.token_hex(32))
-    with open(secret_path, "r", encoding="utf-8") as secret_file:
-        app.config["SECRET_KEY"] = secret_file.read().strip()
+app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
