@@ -1,0 +1,10 @@
+# requirements.txt
+
+flask
+youtube-transcript-api
+google-genai
+python-dotenv
+pypdf
+python-docx
+gunicorn
+requests
