@@ -4,10 +4,14 @@ import sqlite3
 from contextlib import contextmanager
 
 
-DATABASE_PATH = os.environ.get(
-    "DATABASE_PATH",
-    os.path.join(os.path.dirname(__file__), "instance", "learning.db"),
-)
+if os.environ.get("VERCEL"):
+    DATABASE_PATH = os.environ.get("DATABASE_PATH", "/tmp/learning.db")
+else:
+    DATABASE_PATH = os.environ.get(
+        "DATABASE_PATH",
+        os.path.join(os.path.dirname(__file__), "instance", "learning.db")
+    )
+
 
 
 @contextmanager
