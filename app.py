@@ -22,7 +22,6 @@ import os
 import re
 import requests
 import secrets
-import sqlite3
 import time
 
 import learning_store as store
@@ -345,8 +344,8 @@ def register():
         else:
             try:
                 user_id = store.create_user(username, generate_password_hash(password))
-            except sqlite3.IntegrityError as exc:
-                if "UNIQUE constraint failed" not in str(exc):
+            except store.IntegrityError:
+                if store.get_user_by_username(username) is None:
                     raise
                 flash("An account with that username or email already exists.", "error")
             else:
