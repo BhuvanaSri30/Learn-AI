@@ -15,6 +15,7 @@ from werkzeug.utils import secure_filename
 from youtube_transcript_api import NoTranscriptFound, YouTubeTranscriptApi
 from docx import Document
 import google.genai as genai
+from google.genai import types as genai_types
 from io import BytesIO
 import hmac
 import json
@@ -46,6 +47,21 @@ QUIZ_DIFFICULTIES = {
     "Hard": "Make the questions analytical and demanding, including comparisons, cause-and-effect reasoning, and nuanced details.",
 }
 MAX_DOCUMENTS_PER_REQUEST = 10
+VIDEO_TRANSCRIPT_PROMPT = (
+    "Transcribe the intelligible spoken words from the actual video content as "
+    "completely and verbatim as possible, in chronological order. "
+    "Preserve the spoken language. Do not summarize, infer, or use the video's title, "
+    "description, or other metadata. If you cannot access or understand the video's "
+    "spoken content, return exactly VIDEO_CONTENT_UNAVAILABLE."
+)
+
+
+class YouTubeTranscriptBlocked(ValueError):
+    pass
+
+
+class YouTubeTranscriptUnavailable(ValueError):
+    pass
 
 
 def is_temporary_model_error(error):
@@ -85,6 +101,103 @@ def get_video_id(url):
     return match.group(1) if match else None
 
 
+def get_video_transcript_with_gemini(video_url, retries=3):
+    if client is None:
+        raise ValueError(
+            "GEMINI_API_KEY is not set. Set the environment variable GEMINI_API_KEY and restart the app."
+        )
+
+    contents = genai_types.Content(
+        parts=[
+            genai_types.Part(
+                file_data=genai_types.FileData(file_uri=video_url)
+            ),
+            genai_types.Part(text=VIDEO_TRANSCRIPT_PROMPT),
+        ]
+    )
+    for attempt in range(retries):
+        try:
+            response = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=contents,
+            )
+        except Exception as exc:
+            error_text = str(exc).lower()
+            if any(
+                marker in error_text
+                for marker in ("429", "resource_exhausted", "quota", "rate limit")
+            ):
+                raise ValueError(
+                    "Gemini's quota or rate limit was reached while reading the video. "
+                    "Try again after the limit resets; no study set was saved."
+                ) from exc
+            if isinstance(exc, (TimeoutError, requests.exceptions.Timeout)) or any(
+                marker in error_text for marker in ("timeout", "timed out")
+            ):
+                raise ValueError(
+                    "Gemini timed out while processing the video. Please try again; "
+                    "no study set was saved."
+                ) from exc
+            if is_temporary_model_error(exc) and attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            if is_temporary_model_error(exc):
+                raise ValueError(
+                    "Gemini is temporarily unavailable while processing the video. "
+                    "Please try again; no study set was saved."
+                ) from exc
+            if any(
+                marker in error_text
+                for marker in (
+                    "unsupported",
+                    "not supported",
+                    "does not support",
+                    "invalid argument",
+                    "model not found",
+                )
+            ):
+                raise ValueError(
+                    "The configured GEMINI_MODEL could not process YouTube video input. "
+                    "Use a Gemini 2.5 or later model for this fallback; the model setting "
+                    "was not changed; no study set was saved."
+                ) from exc
+            raise ValueError(
+                "Gemini could not process this YouTube video. Confirm that it is public "
+                "and available, then try again; no study set was saved."
+            ) from exc
+
+        transcript = (getattr(response, "text", None) or "").strip()
+        candidates = getattr(response, "candidates", None) or []
+        finish_reason = (
+            getattr(candidates[0], "finish_reason", None) if candidates else None
+        )
+        if finish_reason and "MAX_TOKENS" in str(finish_reason).upper():
+            raise ValueError(
+                "Gemini reached its output limit before extracting the video's spoken "
+                "content completely. No study set was saved."
+            )
+        if (
+            not transcript
+            or re.search(r"\bVIDEO_CONTENT_UNAVAILABLE\b", transcript, re.IGNORECASE)
+            or re.search(
+                r"\b(?:cannot|can't|could not|couldn't|unable to)\s+"
+                r"(?:access|view|read|transcribe)\b",
+                transcript,
+                re.IGNORECASE,
+            )
+        ):
+            raise ValueError(
+                "Gemini could not read spoken content from this public YouTube video. "
+                "No study set was saved."
+            )
+        return transcript
+
+    raise ValueError(
+        "Gemini is temporarily unavailable while processing the video. "
+        "Please try again; no study set was saved."
+    )
+
+
 def get_transcript_text(video_id):
     try:
         transcript = YouTubeTranscriptApi().fetch(
@@ -110,7 +223,7 @@ def get_transcript_text(video_id):
                 TRANSCRIPT_LANGUAGES
             ).fetch(preserve_formatting=False)
         except NoTranscriptFound as exc:
-            raise ValueError(
+            raise YouTubeTranscriptUnavailable(
                 "No transcript is available for this video in English, Telugu, Hindi, or Tamil."
             ) from exc
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
@@ -132,7 +245,7 @@ def get_transcript_text(video_id):
                     "cloud provider",
                 )
             ):
-                raise ValueError(
+                raise YouTubeTranscriptBlocked(
                     "YouTube is blocking transcript requests from this network. Try a "
                     "different network, turn off VPN/proxy, or wait before retrying."
                 ) from exc
@@ -143,7 +256,7 @@ def get_transcript_text(video_id):
             marker in error_text
             for marker in ("youtube is blocking requests", "requestblocked", "ipblocked", "cloud provider")
         ):
-            raise ValueError(
+            raise YouTubeTranscriptBlocked(
                 "YouTube is blocking transcript requests from this network. Try a different "
                 "network, turn off VPN/proxy, or wait before retrying."
             ) from exc
@@ -479,9 +592,19 @@ def index():
             transcript_cache = {}
             for index, video in enumerate(videos, start=1):
                 if video["video_id"] not in transcript_cache:
-                    transcript_cache[video["video_id"]] = get_transcript_text(
-                        video["video_id"]
-                    )
+                    try:
+                        transcript_cache[video["video_id"]] = get_transcript_text(
+                            video["video_id"]
+                        )
+                    except (
+                        YouTubeTranscriptBlocked,
+                        YouTubeTranscriptUnavailable,
+                    ):
+                        transcript_cache[video["video_id"]] = (
+                            get_video_transcript_with_gemini(
+                                f"https://www.youtube.com/watch?v={video['video_id']}"
+                            )
+                        )
                 transcripts.append(
                     {
                         "source_type": "video",

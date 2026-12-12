@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import app
 import learning_store as store
@@ -149,6 +149,230 @@ class LearningFeaturesTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         return response
+
+    def _generate_short(self, video_url, response_type="short", difficulty="Medium"):
+        page = self.client.get("/")
+        response = self.client.post(
+            "/",
+            data={
+                "csrf_token": self._csrf(page),
+                "action": "generate",
+                "video_urls": video_url,
+                "language": "English",
+                "response_type": response_type,
+                "difficulty_level": difficulty,
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(response.status_code, 200)
+        return response
+
+    def test_blocked_or_missing_transcript_uses_gemini_and_persists_source_text(self):
+        video_url = "https://youtu.be/dQw4w9WgXcQ"
+        gemini_video_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        failures = (
+            app.YouTubeTranscriptBlocked("YouTube blocked transcript requests."),
+            app.YouTubeTranscriptUnavailable("No captions are available."),
+        )
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                with patch.object(app, "get_transcript_text", side_effect=failure):
+                    with patch.object(
+                        app,
+                        "get_video_transcript_with_gemini",
+                        return_value=REPEATED_TRANSCRIPT,
+                    ) as gemini_fallback:
+                        response = self._generate_short(video_url)
+
+                html = response.get_data(as_text=True)
+                self.assertIn("A cell membrane controls", html)
+                gemini_fallback.assert_called_once_with(gemini_video_url)
+                study_id = int(
+                    re.search(r"/\?study_id=(\d+)", html).group(1)
+                )
+                study = store.get_study_set(study_id, 1)
+                self.assertEqual(study["transcripts"][0]["text"], REPEATED_TRANSCRIPT)
+                self.assertEqual(
+                    self.generated_prompts[-1],
+                    app.build_generation_prompt(
+                        "short",
+                        "English",
+                        "Medium",
+                        f"Video 1 content:\n{REPEATED_TRANSCRIPT}",
+                    ),
+                )
+                study_page = self.client.get("/")
+                plan_response = self.client.post(
+                    "/study-plan",
+                    data={
+                        "csrf_token": self._csrf(study_page),
+                        "study_id": str(study_id),
+                        "days": "3",
+                    },
+                    follow_redirects=True,
+                )
+                self.assertIn("Day 1: Review the key ideas.", plan_response.get_data(as_text=True))
+                self.assertIn(REPEATED_TRANSCRIPT, self.generated_prompts[-1])
+
+                tutor_response = self.client.post(
+                    "/tutor",
+                    data={
+                        "csrf_token": self._csrf(plan_response),
+                        "study_id": str(study_id),
+                        "message": "Explain the source.",
+                    },
+                    follow_redirects=True,
+                )
+                self.assertIn("controls what enters", tutor_response.get_data(as_text=True))
+                self.assertIn(REPEATED_TRANSCRIPT, self.generated_prompts[-1])
+
+    def test_gemini_video_transcript_uses_configured_model_and_public_url(self):
+        video_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        generation = SimpleNamespace(
+            generate_content=Mock(
+                return_value=SimpleNamespace(text=REPEATED_TRANSCRIPT)
+            )
+        )
+        with patch.object(app, "client", SimpleNamespace(models=generation)):
+            transcript = app.get_video_transcript_with_gemini(video_url)
+
+        self.assertEqual(transcript, REPEATED_TRANSCRIPT)
+        generation.generate_content.assert_called_once()
+        call = generation.generate_content.call_args.kwargs
+        self.assertEqual(call["model"], app.MODEL_NAME)
+        parts = call["contents"].parts
+        self.assertEqual(parts[0].file_data.file_uri, video_url)
+        self.assertIn("actual video content", parts[1].text)
+        self.assertIn("VIDEO_CONTENT_UNAVAILABLE", parts[1].text)
+
+    def test_gemini_video_fallback_rejects_unavailable_or_incomplete_responses(self):
+        invalid_responses = (
+            SimpleNamespace(text="VIDEO_CONTENT_UNAVAILABLE"),
+            SimpleNamespace(text=""),
+            SimpleNamespace(
+                text="truncated",
+                candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+            ),
+        )
+        for response in invalid_responses:
+            with self.subTest(response=response):
+                generation = SimpleNamespace(
+                    generate_content=Mock(return_value=response)
+                )
+                with patch.object(app, "client", SimpleNamespace(models=generation)):
+                    with self.assertRaisesRegex(ValueError, "No study set was saved"):
+                        app.get_video_transcript_with_gemini(
+                            "https://youtu.be/dQw4w9WgXcQ"
+                        )
+
+    def test_gemini_video_fallback_reports_quota_timeout_and_model_errors(self):
+        failures = (
+            (RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded"), "quota or rate limit"),
+            (TimeoutError("request timed out"), "timed out"),
+            (RuntimeError("model does not support video input"), "GEMINI_MODEL"),
+            (RuntimeError("503 Service Unavailable"), "temporarily unavailable"),
+        )
+        for failure, expected_message in failures:
+            with self.subTest(failure=str(failure)):
+                generation = SimpleNamespace(
+                    generate_content=Mock(side_effect=failure)
+                )
+                with patch.object(app.time, "sleep"):
+                    with patch.object(app, "client", SimpleNamespace(models=generation)):
+                        with self.assertRaisesRegex(ValueError, expected_message):
+                            app.get_video_transcript_with_gemini(
+                                "https://youtu.be/dQw4w9WgXcQ"
+                            )
+                if "503" in str(failure):
+                    self.assertEqual(generation.generate_content.call_count, 3)
+
+    def test_gemini_fallback_failure_does_not_save_a_study_set(self):
+        video_url = "https://youtu.be/dQw4w9WgXcQ"
+        before = store.list_study_sets(1)
+        with patch.object(
+            app,
+            "get_transcript_text",
+            side_effect=app.YouTubeTranscriptBlocked("YouTube blocked requests."),
+        ):
+            with patch.object(
+                app,
+                "get_video_transcript_with_gemini",
+                side_effect=ValueError("Gemini quota limit reached."),
+            ):
+                response = self._generate_short(video_url)
+
+        self.assertIn("Gemini quota limit reached.", response.get_data(as_text=True))
+        self.assertEqual(store.list_study_sets(1), before)
+
+    def test_fallback_transcripts_keep_quiz_format_and_difficulty(self):
+        video_url = "https://youtu.be/dQw4w9WgXcQ"
+        with patch.object(
+            app,
+            "get_transcript_text",
+            side_effect=app.YouTubeTranscriptBlocked("YouTube blocked requests."),
+        ):
+            with patch.object(
+                app,
+                "get_video_transcript_with_gemini",
+                return_value=REPEATED_TRANSCRIPT,
+            ):
+                response = self._generate_short(
+                    video_url, response_type="quiz", difficulty="Hard"
+                )
+
+        html = response.get_data(as_text=True)
+        self.assertIn("Question 1", html)
+        self.assertIn('value="Hard" checked', html)
+        study_id = int(re.search(r"/\?study_id=(\d+)", html).group(1))
+        quizzes = store.list_quizzes(study_id, 1)
+        self.assertEqual(quizzes[0]["difficulty"], "Hard")
+        self.assertEqual(len(quizzes[0]["questions"]), 5)
+
+    def test_duplicate_detection_uses_gemini_fallback_transcripts(self):
+        first_url = "https://youtu.be/dQw4w9WgXcQ"
+        second_url = "https://youtu.be/abcdefghijk"
+        blocked_errors = [
+            app.YouTubeTranscriptBlocked("YouTube blocked requests."),
+            app.YouTubeTranscriptBlocked("YouTube blocked requests."),
+        ]
+        with patch.object(
+            app, "get_transcript_text", side_effect=blocked_errors
+        ):
+            with patch.object(
+                app,
+                "get_video_transcript_with_gemini",
+                return_value=REPEATED_TRANSCRIPT,
+            ) as fallback:
+                response = self._generate_short(f"{first_url}\n{second_url}")
+
+        html = response.get_data(as_text=True)
+        self.assertIn("Repeated content detected.", html)
+        study_id = int(re.search(r"/\?study_id=(\d+)", html).group(1))
+        study = store.get_study_set(study_id, 1)
+        self.assertEqual(study["duplicate_pairs"][0]["duplicate_source"], 2)
+        self.assertEqual(fallback.call_count, 2)
+        self.assertEqual(
+            fallback.call_args_list[0].args[0],
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        )
+        self.assertEqual(
+            fallback.call_args_list[1].args[0],
+            "https://www.youtube.com/watch?v=abcdefghijk",
+        )
+
+    def test_unrelated_transcript_error_does_not_use_gemini_fallback(self):
+        before = store.list_study_sets(1)
+        with patch.object(
+            app,
+            "get_transcript_text",
+            side_effect=ValueError("The YouTube request timed out."),
+        ):
+            with patch.object(app, "get_video_transcript_with_gemini") as fallback:
+                response = self._generate_short("https://youtu.be/dQw4w9WgXcQ")
+
+        fallback.assert_not_called()
+        self.assertIn("The YouTube request timed out.", response.get_data(as_text=True))
+        self.assertEqual(store.list_study_sets(1), before)
 
     def test_multiple_videos_quiz_overlap_scoring_and_targeted_retest(self):
         response = self._generate_quiz("Medium")
